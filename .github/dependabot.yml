@@ -10,6 +10,14 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    # The exporter imports github.com/PlakarKorp/kloset/location, which the
+    # v1.2.0 stable restructure dropped (default branch has no location/ dir).
+    # Moving the deliberate v1.2.0-alpha.5 pin to v1.2.0 fails the WHOLE gomod
+    # run with dependency_file_not_resolvable - no module gets PRs (dead since
+    # 2026-10-12, e.g. run 50560679425). Drop this ignore once upstream
+    # restores the package or the exporter stops importing it.
+    ignore:
+      - dependency-name: github.com/PlakarKorp/kloset
     groups:
       # The plugin's gRPC contract with plakar comes from these modules, so they
       # move together, majors included.
