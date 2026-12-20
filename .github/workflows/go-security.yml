@@ -1,0 +1,154 @@
+---
+name: go-security
+
+# Weekly vulnerability backstop for the Go pins. Scans the whole module graph
+# with govulncheck's -scan=package (every known vulnerability, not just the
+# reachable ones CI's per-pull-request symbol scan sees), moves the affected
+# modules to their latest release and the toolchain past the stdlib findings,
+# gates on go build, and opens a pull request when anything moved.
+#
+# Why this exists: golang.org/x/net sat at v0.60.0 with four published CVEs
+# from late October until PR #107, because CI's govulncheck only runs per push
+# and pull request, and its symbol scan never sees a vulnerable pin nothing
+# imports. Dependabot's gomod run cannot fill the gap either: while
+# PlakarKorp/kloset@latest (v1.2.0) lacks the location package the exporter
+# imports, that one unresolvable dependency fails the entire run (checked
+# 2026-12-20), so no gomod pull request arrived between 2026-10-12 and then.
+#
+# The PlakarKorp pins track the plakar release (updatecli/plakar.yaml and the
+# dependabot `plakar` group), so a vulnerability there fails this job loudly
+# instead of moving them by hand-breaking code.
+# The PR is opened with UPDATECLI_TOKEN because a GITHUB_TOKEN pull request
+# starts no workflows, and this one must run CI, same reason as updatecli.yml.
+
+on:
+  schedule:
+    # Tuesdays, 06:41 UTC.
+    - cron: '41 6 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-security
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: module vulnerability scan
+    runs-on: ubuntu-24.04
+    # The token below can push and open pull requests, so the job only runs
+    # from main.
+    if: github.ref == 'refs/heads/main'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the token
+        env:
+          UPDATECLI_TOKEN: ${{ secrets.UPDATECLI_TOKEN }}
+        run: |
+          if [ -z "$UPDATECLI_TOKEN" ]; then
+            echo "::error::Secret UPDATECLI_TOKEN is not set (needs contents and pull requests write)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ secrets.UPDATECLI_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Scan and move
+        env:
+          UPDATECLI_TOKEN: ${{ secrets.UPDATECLI_TOKEN }}
+          GH_TOKEN: ${{ secrets.UPDATECLI_TOKEN }}
+        run: |
+          set -euo pipefail
+          findings="$RUNNER_TEMP/findings.json"
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -scan=package -json ./... > "$findings"
+          # The scan must have talked to the database; an empty file is a
+          # failure, not a clean bill of health.
+          grep -q '"scanner_name"' "$findings" || {
+            echo "::error::govulncheck produced no findings (database unreachable?)"
+            exit 1
+          }
+          report=$(jq -r 'select(has("finding")) | .finding
+            | "\(.trace[0].module) \(.trace[0].version) \(.osv) fixed=\(.fixed_version)"' "$findings")
+          mods=$(jq -r 'select(has("finding")) | .finding
+            | select(.trace[0].module != "stdlib") | .trace[0].module' "$findings" | sort -u)
+          tc=$(jq -r 'select(has("finding")) | .finding
+            | select(.trace[0].module == "stdlib") | .fixed_version' "$findings" \
+            | sed 's/^v//' | sort -V | tail -1)
+          if printf '%s\n' "$mods" | grep -q '^github\.com/PlakarKorp/'; then
+            echo "::error::vulnerable PlakarKorp module(s):"
+            printf '%s\n' "$mods" | grep '^github\.com/PlakarKorp/'
+            echo "They track the plakar release pins (updatecli/plakar.yaml); move them by hand."
+            exit 1
+          fi
+          current_tc=$(sed -n 's/^toolchain //p' go.mod)
+          need_tc=0
+          if [ -n "$tc" ] && [ "$current_tc" != "go$tc" ]; then
+            newest=$(printf '%s\n%s\n' "${current_tc#go}" "$tc" | sort -V | tail -1)
+            if [ "$newest" = "$tc" ]; then
+              need_tc=1
+            fi
+          fi
+          if [ -z "$mods" ] && [ "$need_tc" = 0 ]; then
+            echo "No vulnerability in the module graph needs a move."
+            exit 0
+          fi
+          for m in $mods; do
+            go get "${m}@latest"
+          done
+          if [ "$need_tc" = 1 ]; then
+            go mod edit -toolchain="go${tc}"
+          fi
+          go mod tidy
+          # A module whose latest release does not build must fail here, not
+          # in a pull request nobody opened.
+          go build ./...
+          if git diff --quiet -- go.mod go.sum; then
+            echo "govulncheck found findings but the pins already resolve past them."
+            exit 0
+          fi
+          branch="chore/go-security-$(date -u +%Y%m%d-%H%M)"
+          git config user.name updatecli
+          git config user.email updatecli@users.noreply.github.com
+          git checkout -b "$branch"
+          git add go.mod go.sum
+          git commit -s -m "fix(deps): move vulnerable Go modules and the toolchain past known CVEs"
+          git push "https://x-access-token:${UPDATECLI_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "$branch"
+          changes=$(git diff HEAD~1 HEAD -- go.mod | grep -vE '^(\+\+\+|---|index |diff |@@ )' || true)
+          {
+            echo "govulncheck's module scan (\`-scan=package\`, every known vulnerability in the"
+            echo "dependency graph, not just the reachable ones) found findings this pull request"
+            echo "moves past: every affected module to its latest release, the toolchain to the"
+            echo "version that fixes the stdlib findings. The PlakarKorp pins track the plakar"
+            echo "release and are untouched."
+            echo
+            echo "Findings:"
+            echo
+            echo '```'
+            printf '%s\n' "$report"
+            echo '```'
+            echo
+            echo "Changes:"
+            echo
+            echo '```'
+            printf '%s\n' "$changes"
+            echo '```'
+            echo
+            echo "CI on this pull request runs the full build, lint and test suite."
+          } > "$RUNNER_TEMP/pr-body.md"
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$branch" \
+            --title "fix(deps): move vulnerable Go modules and the toolchain past known CVEs" \
+            --label dependencies \
+            --label security \
+            --body-file "$RUNNER_TEMP/pr-body.md"
