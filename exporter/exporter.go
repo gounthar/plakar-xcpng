@@ -205,17 +205,19 @@ func (p *Exporter) Export(ctx context.Context, records <-chan *connectors.Record
 		}
 
 		disk, err := p.restoreDisk(ctx, srRef, sparse, base, record)
-		if err != nil {
+		if err != nil && disk.ref == "" {
 			results <- record.Error(err) // closes the reader
 			continue
 		}
 		key := dir + "/" + vdiUUID
-		restored[key] = disk
+		if err == nil {
+			restored[key] = disk
+		}
 		// The next record comes only once this reader is closed (go-kloset-sdk,
 		// receiveRecords), so it is closed now and the result sent later.
 		_ = record.Close()
 		record.Reader = nil
-		disks = append(disks, doneDisk{record: record, key: key, dir: dir, ref: disk.ref})
+		disks = append(disks, doneDisk{record: record, key: key, dir: dir, ref: disk.ref, err: err})
 	}
 
 	failed := p.createVMs(ctx, vms, restored, sparse, results)
@@ -231,10 +233,12 @@ func (p *Exporter) Export(ctx context.Context, records <-chan *connectors.Record
 	// destroy failed, which its record then says. No path in
 	// the messages: plakar prefixes every record error with it.
 	errs := make([]error, len(disks))
-	var unowned []string
+	var unowned []string // to destroy here: no VM's cleanup does
 	for i, d := range disks {
 		var err error
 		switch {
+		case d.err != nil:
+			err = d.err
 		case owned[d.key] && failed[d.dir] && p.notDestroyed[d.ref] != nil:
 			err = fmt.Errorf("its VM was not restored, see %s; destroying VDI %s failed: %w", xapi.MetaFilename, d.ref, p.notDestroyed[d.ref])
 		case owned[d.key] && failed[d.dir]:
@@ -247,7 +251,7 @@ func (p *Exporter) Export(ctx context.Context, records <-chan *connectors.Record
 		default:
 			err = fmt.Errorf("no %s in the restore for this disk, so no VM to attach it to: its VDI was destroyed", xapi.MetaFilename)
 		}
-		if err != nil && !owned[d.key] {
+		if d.err != nil || err != nil && !owned[d.key] {
 			unowned = append(unowned, d.ref)
 		}
 		errs[i] = err
@@ -256,7 +260,7 @@ func (p *Exporter) Export(ctx context.Context, records <-chan *connectors.Record
 	left := p.destroyVDIs(ctx, unowned)
 	for i, d := range disks {
 		err := errs[i]
-		if derr := left[d.ref]; derr != nil && !owned[d.key] {
+		if derr := left[d.ref]; derr != nil && (d.err != nil || !owned[d.key]) {
 			err = fmt.Errorf("%w; destroying VDI %s failed: %w", err, d.ref, derr)
 		}
 		results <- result(d.record, err)
@@ -269,6 +273,7 @@ type doneDisk struct {
 	key    string // dir + "/" + original VDI UUID
 	dir    string
 	ref    string
+	err    error // its import failed and xapi still held its VDI
 }
 
 // createVMs makes each VM from its vm.json and returns the directories of the VMs
@@ -336,6 +341,9 @@ func (p *Exporter) srZeroesNewVDIs(ctx context.Context, srRef string) (bool, err
 //
 // With allow_incomplete_disks on such an SR, the end of the stored file goes through
 // shortTail: a part sector and a trailing xapi error page are not disk data.
+//
+// A ref returned with an error is the VDI of a failed import that xapi still holds. The
+// caller destroys it once every disk is in: waiting here would hold up the next disks.
 func (p *Exporter) restoreDisk(ctx context.Context, srRef string, sparse bool, name string, record *connectors.Record) (restoredDisk, error) {
 	size := record.FileInfo.Lsize
 	var r io.Reader = record.Reader
@@ -394,10 +402,12 @@ func (p *Exporter) restoreDisk(ctx context.Context, srRef string, sparse bool, n
 		return p.client.ImportRawVDI(ctx, ref, size, r, task)
 	})
 	if err != nil {
-		if derr := p.client.Call(context.WithoutCancel(ctx), nil, "VDI.destroy", ref); derr != nil {
-			err = errors.Join(err, derr)
-		} else {
-			p.unwatch(vdiKey(ref))
+		derr := p.destroyRef(ctx, cleanupRetry, "VDI.destroy", ref)
+		if heldByXapi(derr) {
+			return restoredDisk{ref: ref}, err
+		}
+		if derr != nil {
+			err = errors.Join(err, fmt.Errorf("destroying VDI %s failed: %w", ref, derr))
 		}
 		return restoredDisk{}, err
 	}

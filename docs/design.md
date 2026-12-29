@@ -216,7 +216,8 @@ Nothing guarantees that `vm.json` arrives before the disks, so:
    does not name it, or one beside a `vm.json` that could not be read) has its VDI
    destroyed and its result is an error, since the restore makes VMs, not loose disks.
    The disks of a VM that was not restored report that too. A failed `.raw` is reported
-   as it fails.
+   as it fails, unless xapi still holds its VDI: then it is reported here too, once the
+   VDI is destroyed or the wait for it is over.
 
 A restore that fails partway removes what it made. A VM that cannot be made, attached
 or checked for Secure Boot is destroyed with its restored VDIs (`VM.destroy` removes the
@@ -254,7 +255,8 @@ ended, or a day after it was created if the write never started (`completed_task
 and `pending_task_timeout` in xapi's `xapi_globs.ml`). A cleanup that fails while the exporter is alive leaves its object listed, so the
 watchdog tries it once more when the exporter exits. A VDI xapi still holds (`VDI_IN_USE`,
 as after an import whose connection was cut) is retried by the exporter itself, all of a VM's held disks together, for up to
-3 minutes; what is still held then, or held when the restore was interrupted, is left to the watchdog, and the disk's
+3 minutes. The VDI of a failed import is tried at once, then, if held, once every disk is in, so it does not hold
+up the next disk. What is still held then, or held when the restore was interrupted, is left to the watchdog, and the disk's
 error says so. The exporter waits 30 s for the watchdog when it closes, which covers the usual hold
 of about a second; a watchdog still at work then goes on in the background, and the exporter says so with
 the restore ID, so a disk held for long does not keep `plakar restore` running for the watchdog's

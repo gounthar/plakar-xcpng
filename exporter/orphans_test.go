@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/PlakarKorp/kloset/connectors"
@@ -831,5 +832,73 @@ func TestKeptVMDisksGetTheirNames(t *testing.T) {
 				t.Fatalf("%s named %q / %q, want web-root / root disk", ref, f.vdiLabels[ref], f.vdiDesc[ref])
 			}
 		})
+	}
+}
+
+// brokenDiskIn is diskIn whose data stops with an error, so that its import fails.
+func brokenDiskIn(dir, uuid string) *connectors.Record {
+	r := diskIn(dir, uuid)
+	r.Reader = io.NopCloser(iotest.ErrReader(errors.New("store went away")))
+	return r
+}
+
+// listedVDIs returns the VDIs left to the watchdog. A failed import also leaves its task
+// listed, on purpose (see importing).
+func listedVDIs(t *testing.T, rec *recordWatchdog) []string {
+	t.Helper()
+	return slices.DeleteFunc(rec.pending(t), func(key string) bool { return !strings.HasPrefix(key, "vdi/") })
+}
+
+// The VDI of a failed import that xapi still holds for a moment is destroyed by the
+// restore: the record gives the import's error alone, and the VDI is not left listed. The
+// VM's other disk goes with the VM.
+func TestFailedImportWaitsForItsHeldVDI(t *testing.T) {
+	f := &restoreXAPI{heldFor: map[string]int{"OpaqueRef:vdi0": 3}}
+	p, rec := recordedExporter(t, f)
+	p.opts.srUUID = "sr-uuid"
+	broken, good := brokenDiskIn("/vm", "a"), diskIn("/vm", "b")
+	got := exportRecords(t, p, broken, good, metaRecord(t, "/vm", vmJSON(t, "a", "b")))
+	err := got[broken.Pathname]
+	if err == nil || !strings.Contains(err.Error(), "store went away") || strings.Contains(err.Error(), "VDI_IN_USE") {
+		t.Fatalf("error %v, want the import's alone", err)
+	}
+	if err := got[good.Pathname]; err == nil || !strings.Contains(err.Error(), "its VM was not restored") {
+		t.Fatalf("the other disk's error is %v", err)
+	}
+	for _, ref := range []string{"OpaqueRef:vdi0", "OpaqueRef:vdi1"} {
+		if !slices.Contains(f.destroyed, ref) {
+			t.Fatalf("destroyed %q, want %s too", f.destroyed, ref)
+		}
+	}
+	if left := listedVDIs(t, rec); len(left) != 0 {
+		t.Fatalf("left %q listed for the watchdog", left)
+	}
+}
+
+// Failed imports whose VDIs stay held share one wait once every disk is in, instead of
+// each holding up the next disk. Their errors say the watchdog tries again.
+func TestFailedImportsShareOneWait(t *testing.T) {
+	old := heldWait
+	heldWait = 500 * time.Millisecond
+	t.Cleanup(func() { heldWait = old })
+	f := &restoreXAPI{held: map[string]bool{"OpaqueRef:vdi0": true, "OpaqueRef:vdi1": true, "OpaqueRef:vdi2": true}}
+	p, rec := recordedExporter(t, f)
+	p.opts.srUUID = "sr-uuid"
+	start := time.Now()
+	got := exportRecords(t, p, brokenDiskIn("/vm", "a"), brokenDiskIn("/vm", "b"), brokenDiskIn("/vm", "c"),
+		metaRecord(t, "/vm", vmJSON(t, "a", "b", "c")))
+	if took := time.Since(start); took > 5*heldWait/2 { // one after another: 3
+		t.Fatalf("three held disks took %s, want about one heldWait (%s)", took, heldWait)
+	}
+	for i, uuid := range []string{"a", "b", "c"} {
+		err := got["/vm/"+xapi.DiskFilename("0", uuid)]
+		for _, want := range []string{"store went away", fmt.Sprintf("OpaqueRef:vdi%d", i), "VDI_IN_USE", heldRetryHint} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("disk %s: error %v does not say %q", uuid, err, want)
+			}
+		}
+	}
+	if left := listedVDIs(t, rec); len(left) != 3 {
+		t.Fatalf("listed %q, want the three held VDIs", left)
 	}
 }
