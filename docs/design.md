@@ -216,7 +216,8 @@ Nothing guarantees that `vm.json` arrives before the disks, so:
    does not name it, or one beside a `vm.json` that could not be read) has its VDI
    destroyed and its result is an error, since the restore makes VMs, not loose disks.
    The disks of a VM that was not restored report that too. A failed `.raw` is reported
-   as it fails.
+   as it fails, unless xapi still holds its VDI: then it is reported here too, once the
+   VDI is destroyed or the wait for it is over.
 
 A restore that fails partway removes what it made. A VM that cannot be made, attached
 or checked for Secure Boot is destroyed with its restored VDIs (`VM.destroy` removes the

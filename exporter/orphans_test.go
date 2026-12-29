@@ -887,7 +887,7 @@ func TestFailedImportsShareOneWait(t *testing.T) {
 	start := time.Now()
 	got := exportRecords(t, p, brokenDiskIn("/vm", "a"), brokenDiskIn("/vm", "b"), brokenDiskIn("/vm", "c"),
 		metaRecord(t, "/vm", vmJSON(t, "a", "b", "c")))
-	if took := time.Since(start); took > 2*heldWait {
+	if took := time.Since(start); took > 5*heldWait/2 { // one after another: 3
 		t.Fatalf("three held disks took %s, want about one heldWait (%s)", took, heldWait)
 	}
 	for i, uuid := range []string{"a", "b", "c"} {
